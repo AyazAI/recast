@@ -1747,8 +1747,12 @@ function genericPrintNoParens(
     case "TemplateElement":
       return fromVerbatimString(n.value.raw);
 
-    case "TemplateLiteral": {
-      const expressions = path.map(print, "expressions");
+    case "TemplateLiteral":
+    case "TSTemplateLiteralType": {
+      const expressions = path.map(
+        print,
+        n.type === "TemplateLiteral" ? "expressions" : "types",
+      );
       parts.push("`");
 
       path.each(function (childPath) {
@@ -1765,12 +1769,11 @@ function genericPrintNoParens(
     }
 
     case "TaggedTemplateExpression":
-      parts.push(path.call(print, "tag"));
-      if (n.typeParameters) {
-        parts.push(path.call(print, "typeParameters"));
-      }
-      parts.push(path.call(print, "quasi"));
-      return concat(parts);
+      return concat([
+        path.call(print, "tag"),
+        printTypeArguments(path, print),
+        path.call(print, "quasi"),
+      ]);
 
     // These types are unprintable because they serve as abstract
     // supertypes for other (printable) types.
@@ -2403,7 +2406,7 @@ function genericPrintNoParens(
         "(",
         printFunctionParams(path, options, print),
         ") => ",
-        path.call(print, "typeAnnotation", "typeAnnotation"),
+        path.call(print, getReturnTypeName(n), "typeAnnotation"),
       ]);
 
     case "TSConstructorType":
@@ -2413,7 +2416,7 @@ function genericPrintNoParens(
         "(",
         printFunctionParams(path, options, print),
         ") => ",
-        path.call(print, "typeAnnotation", "typeAnnotation"),
+        path.call(print, getReturnTypeName(n), "typeAnnotation"),
       ]);
 
     case "TSMappedType": {
@@ -2428,7 +2431,13 @@ function genericPrintNoParens(
       parts.push(
         readonly,
         "[",
-        path.call(print, "typeParameter"),
+        n.key
+          ? concat([
+              path.call(print, "key"),
+              " in ",
+              path.call(print, "constraint"),
+            ])
+          : path.call(print, "typeParameter"),
         n.nameType ? concat([" as ", path.call(print, "nameType")]) : "",
         "]",
         optional,
@@ -2508,7 +2517,7 @@ function genericPrintNoParens(
       return concat([
         "typeof ",
         path.call(print, "exprName"),
-        path.call(print, "typeParameters"),
+        printTypeArguments(path, print),
       ]);
 
     case "TSParameterProperty":
@@ -2539,7 +2548,7 @@ function genericPrintNoParens(
     case "TSTypeReference":
       return concat([
         path.call(print, "typeName"),
-        path.call(print, "typeParameters"),
+        printTypeArguments(path, print),
       ]);
 
     case "TSQualifiedName":
@@ -2627,7 +2636,7 @@ function genericPrintNoParens(
         "(",
         printFunctionParams(path, options, print),
         ")",
-        path.call(print, "typeAnnotation"),
+        path.call(print, getReturnTypeName(n)),
       );
 
       return concat(parts);
@@ -2654,7 +2663,7 @@ function genericPrintNoParens(
         "(",
         printFunctionParams(path, options, print),
         ")",
-        path.call(print, "typeAnnotation"),
+        path.call(print, getReturnTypeName(n)),
       ]);
 
     case "TSConstructSignatureDeclaration":
@@ -2668,7 +2677,7 @@ function genericPrintNoParens(
         "(",
         printFunctionParams(path, options, print),
         ")",
-        path.call(print, "typeAnnotation"),
+        path.call(print, getReturnTypeName(n)),
       );
 
       return concat(parts);
@@ -2762,6 +2771,11 @@ function genericPrintNoParens(
         path.call(print, "id"),
       );
 
+      if (n.body) {
+        parts.push(" ", path.call(print, "body"));
+        return concat(parts);
+      }
+
       const memberLines = fromString(",\n").join(path.map(print, "members"));
 
       if (memberLines.isEmpty()) {
@@ -2773,10 +2787,20 @@ function genericPrintNoParens(
       return concat(parts);
     }
 
+    case "TSEnumBody":
+      return printBracedBody(
+        printDanglingComments(path, print),
+        fromString(",\n").join(path.map(print, "members")),
+        options,
+      );
+
     case "TSExpressionWithTypeArguments":
+    case "TSClassImplements":
+    case "TSInterfaceHeritage":
+    case "TSInstantiationExpression":
       return concat([
         path.call(print, "expression"),
-        path.call(print, "typeParameters"),
+        printTypeArguments(path, print),
       ]);
 
     case "TSInterfaceBody": {
@@ -2796,7 +2820,7 @@ function genericPrintNoParens(
     }
 
     case "TSImportType":
-      parts.push("import(", path.call(print, "argument"));
+      parts.push("import(", path.call(print, n.source ? "source" : "argument"));
 
       if (n.options) {
         parts.push(", ", path.call(print, "options"));
@@ -2808,9 +2832,7 @@ function genericPrintNoParens(
         parts.push(".", path.call(print, "qualifier"));
       }
 
-      if (n.typeParameters) {
-        parts.push(path.call(print, "typeParameters"));
-      }
+      parts.push(printTypeArguments(path, print));
 
       return concat(parts);
 
@@ -2839,7 +2861,8 @@ function genericPrintNoParens(
           parts.push("declare ");
         }
 
-        if (!n.global) {
+        // Babel 8 has a .kind of "global" instead of .global.
+        if (!n.global && n.kind !== "global") {
           const isExternal =
             n.id.type === "StringLiteral" ||
             (n.id.type === "Literal" && typeof n.id.value === "string");
@@ -2893,15 +2916,6 @@ function genericPrintNoParens(
         naked,
         options,
       );
-    }
-
-    case "TSInstantiationExpression": {
-      parts.push(
-        path.call(print, "expression"),
-        path.call(print, "typeParameters"),
-      );
-
-      return concat(parts);
     }
 
     // https://github.com/babel/babel/pull/10148
@@ -3414,6 +3428,21 @@ function printArgumentsList(
   }
 
   return concat(["(", joined, ")"]);
+}
+
+// Babel 8 and typescript-eslint call the type arguments of TypeScript nodes
+// .typeArguments, and Babel 7 calls them .typeParameters.
+function printTypeArguments(path: FastPathInstance, print: PrintFunction) {
+  return concat([
+    path.call(print, "typeParameters"),
+    path.call(print, "typeArguments"),
+  ]);
+}
+
+// Babel 8 and typescript-eslint call the return type of TypeScript function
+// types and signatures .returnType, and Babel 7 calls it .typeAnnotation.
+function getReturnTypeName(node: any) {
+  return node.returnType ? "returnType" : "typeAnnotation";
 }
 
 function printFunctionParams(
